@@ -25,3 +25,15 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Time series project
+projects/time_series_forecasting/data/raw/
+projects/time_series_forecasting/data/processed/
+
+# Model checkpoints
+*.pt
+*.pth
+*.ckpt
+
+# Training logs
+runs/
