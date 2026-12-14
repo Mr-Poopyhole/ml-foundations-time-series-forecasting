@@ -1,0 +1,121 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+from pathlib import Path
+from D_i import collect_sample_errors
+from time_series_forecasting.data import (
+    load_dataset,
+    get_split_boundaries,
+    get_split_starts,
+    make_windows,
+)
+
+def compute_window_features(X_windows):
+    """
+    根据输入窗口 X (n_samples, lookback) 计算三个统计量。
+    严格只使用预测起点之前（含起点）的数据。
+    """
+    # 获取输入窗口的最后一个时间步作为 Anchor (预测起点)
+    anchor = X_windows[:, -1]  # shape: (n_samples,)
+    
+    # 1. Local Level: 输入窗口的均值
+    local_level = np.mean(X_windows, axis=1)
+    
+    # 2. Local Std: 输入窗口的标准差
+    local_std = np.std(X_windows, axis=1)
+    
+    # 3. Input Deviation: 窗口末端值(anchor)与窗口均值的差
+    input_deviation = anchor - local_level
+    
+    return local_level, local_std, input_deviation
+
+def analyze_features_vs_delta_advantage(X_windows, sample_errors, split="val", target_alpha=1.00, n_bins=5):
+    """
+    分析三个特征与 Delta 优势 (d_i) 的关系，并绘图。
+    """
+    # 计算配对误差差 d_i
+    mae_abs = sample_errors[target_alpha]["absolute"]
+    mae_delta = sample_errors[target_alpha]["delta"]
+    d_i = mae_abs - mae_delta
+    
+    # 计算特征
+    level, std, dev = compute_window_features(X_windows)
+    
+    # 组装为 DataFrame 方便后续分析
+    df = pd.DataFrame({
+        "d_i": d_i,
+        "Local_Level": level,
+        "Local_Std": std,
+        "Input_Deviation": dev
+    })
+    
+    features = ["Local_Level", "Local_Std", "Input_Deviation"]
+    feature_labels = ["Local Level (Mean)", "Local Std (Volatility)", "Input Deviation (Anchor - Mean)"]
+    
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
+    
+    print(f"\n" + "="*50)
+    print(f"=== [{split.upper()}] 特征与 Delta 优势 (d_i) 关系分析 ===")
+    print("="*50)
+    
+    for i, (feat, label) in enumerate(zip(features, feature_labels)):
+        ax = axes[i]
+        
+        # 1. 计算 Spearman 相关系数
+        # 使用 spearmanr 是因为特征与误差的单调关系不一定是线性的，且对异常值稳健
+        rho, p_val = stats.spearmanr(df[feat], df["d_i"])
+        
+        # 2. 绘制散点图 + 趋势线
+        # 散点
+        sns.scatterplot(data=df, x=feat, y="d_i", alpha=0.2, ax=ax, color="gray", edgecolor=None)
+        
+        # 分箱均值连线 (替代可能过拟合的低秩平滑，展示区间趋势)
+        # 按特征值分为 n_bins 个等频区间，计算每个区间 d_i 的均值
+        df['bin'] = pd.qcut(df[feat], q=n_bins, duplicates='drop')
+        bin_means = df.groupby('bin', observed=False)['d_i'].mean().reset_index()
+        # 获取每个区间的中心点用于画图
+        bin_means[feat] = [interval.mid for interval in bin_means['bin']]
+        
+        ax.plot(bin_means[feat], bin_means['d_i'], color="crimson", marker="o", 
+                linewidth=2, label=f"Mean $d_i$ per bin")
+        
+        # 基准线
+        ax.axhline(0, color='black', linestyle='--', linewidth=1)
+        
+        # 标题和标签
+        ax.set_title(f"{label}\nSpearman $\\rho$ = {rho:.3f} (p={p_val:.2e})")
+        ax.set_xlabel(label)
+        ax.set_ylabel("d_i (Absolute - Delta)")
+        ax.grid(True, alpha=0.3)
+        
+        # 打印分箱统计
+        print(f"\n>> {label} 的分箱统计:")
+        bin_stats = df.groupby('bin', observed=False)['d_i'].agg(['mean', 'median', 'count'])
+        print(bin_stats.to_string(float_format=lambda v: f"{v:.4f}"))
+        
+    plt.tight_layout()
+    plt.savefig(f"feature_vs_delta_advantage_{split}.png", dpi=300)
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    for split in ["val", "test"]:
+        sample_errors, bin_idx, n_bins = collect_sample_errors(split=split)
+    
+        # 重新获取 X_windows 用于提取特征
+        CURRENT_DIR = Path(__file__).resolve().parent
+        DATA_PATH = CURRENT_DIR.parent.parent / "data" / "raw" / "ETTh1.csv"
+        lookback = 168; horizon = 24
+        df = load_dataset(DATA_PATH, "date")
+        train_end, val_end, test_end = get_split_boundaries(len(df))
+        _, val_starts, test_starts = get_split_starts(train_end, val_end, test_end, lookback, horizon)
+        
+        values = df["OT"].to_numpy()
+        if split == "val":
+            X_eval, _ = make_windows(values, val_starts, lookback, horizon)
+        else:
+            X_eval, _ = make_windows(values, test_starts, lookback, horizon)
+            
+        analyze_features_vs_delta_advantage(X_eval, sample_errors, split=split)
